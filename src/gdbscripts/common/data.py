@@ -1,4 +1,6 @@
 import gdb
+import traceback
+import sys
 
 # look at C operator precedence
 class srep:
@@ -53,13 +55,32 @@ class srep:
         return self.call(*args)
 
     def parseeval(self):
-        return gdb.parse_and_eval(self.value)
+        try:
+            p = gdb.parse_and_eval(self.value)
+        except gdb.error as e:
+            MSG = f"{str(e)} in:\n{self.value}"
+            raise ValueError(MSG)
+        p = str(p).split(" ")[0]
+        try:
+            p = int(p)
+        except:
+            p = int(p, 16)
+        return p
     
     def execprint(self):
-        gdb.execute(f"p {self.value}")
+        try:
+            gdb.execute(f"p {self.value}")
+        except Exception as e:
+            MSG = f"{str(e)} in:\n{self.value}"
+            raise ValueError(MSG)
     
     def execstring(self):
-        return gdb.execute(f"p {self.value}", to_string = True)
+        try:
+            v = gdb.execute(f"p {self.value}", to_string = True)
+        except gdb.error as e:
+            MSG = f"{str(e)} in:\n{self.value}"
+            raise ValueError(MSG)
+        return v
 
     def __str__(self):
         return self.value

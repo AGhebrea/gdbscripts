@@ -1,20 +1,38 @@
 import gdb
 import gdbscripts.common.utils as utils
 import gdbscripts.common.data as data
+import gdbscripts.python.aux as aux
 
 # TODO: set refcount to 0 after copying string ?
-def get_py_object_string(address):
-    sa = ( data.srep("PyObject_Str")
-        .call(address)
+def set_current_exception(tstate, value):
+    tstate_current_exception = ( data.srep(tstate)
+        .cast("PyThreadState*")
+        .dereferenceAccess("current_exception")
+    )
+    gdb.execute(f"set {tstate_current_exception} = {value}")
+
+def get_current_exception(tstate):
+    return (data.srep(tstate)
+        .cast("PyThreadState*")
+        .dereferenceAccess("current_exception")
     ).parseeval()
+
+def get_py_object_string(address):
+    tstate_str = utils.get_from_backtrace("_PyEval_EvalFrame", "tstate")
+    exc_object_address = get_current_exception(tstate_str)
+    set_current_exception(tstate_str, 0)
+    sa = str(( data.srep("PyObject_Str")
+        .call(address)
+    ).parseeval(    )).split(" ")[0]
     s = gdb.execute(f"x/s {sa}+0x28", to_string=True)
+    set_current_exception(tstate_str, exc_object_address)
     # Strip gdb additions
     i = s.find("\"")
     s = s[i+1:-2]
     return s
 
 # TODO: print locals as well, for that we need to call the repr function and figure out how to clean up the object 
-    # after printing
+# after printing
 class pybtrace(gdb.Command):
     chunk_list = None
 
@@ -37,11 +55,14 @@ class pybtrace(gdb.Command):
         return framesize
 
     def get_local_address_helper(self, frame_addr, index):
-        return (data.srep(frame_addr)
+        v = (data.srep(frame_addr)
             .cast("struct _PyInterpreterFrame *")
             .dereferenceAccess("localsplus")
             .index(index)
         ).parseeval()
+        # normalize to be just address:
+        v = str(v).split(" ")[0]
+        return v
 
     def get_locals_plus_names_helper(self, frame_addr):
         localsplusnames = (data.srep(frame_addr)
@@ -71,7 +92,7 @@ class pybtrace(gdb.Command):
             .dereferenceAccess("co_argcount")
         ).parseeval()
         if(argcount == 0):
-            return ""
+            return None
         s = ""
         localnames = self.get_locals_plus_names_helper(frame_addr)
         for i in range(argcount):
@@ -98,7 +119,7 @@ class pybtrace(gdb.Command):
         filename_str = filename_str.split("\"")[1]
         funcname_str = funcname_str.split("\"")[1]
         arguments_str = self.get_arguments_with_values(frame_addr)
-        return (filename_str, funcname_str, arguments_str)
+        return (filename_str, funcname_str, frame_addr, arguments_str)
 
     def parse_chunk(self, chunk_addr, top_addr):
         ptr = int(chunk_addr) + 0x20
@@ -140,5 +161,117 @@ class pybtrace(gdb.Command):
         # the self.chunk_list is printed in order. each list inside chunk_list, is printed backwards.
         for chunk in self.chunk_list:
             for i in range(len(chunk) - 1, 0, -1):
-                print(f"{chunk[i][0]}: {chunk[i][1]}\n{chunk[i][2]}")
-        pass
+                if (chunk[i][3] == None):
+                    print(f"{chunk[i][0]}: {chunk[i][1]} (frame= {hex(chunk[i][2])})")
+                else:
+                    # chunk[i][3] already has a trailing newline
+                    print(f"{chunk[i][0]}: {chunk[i][1]} (frame= {hex(chunk[i][2])})\n{chunk[i][3]}", end="")
+
+class pyframe(gdb.Command):
+    def __init__(self):
+        super().__init__("pyframe", gdb.COMMAND_USER, gdb.COMPLETE_NONE, False)
+
+    def invoke(self, arg, from_tty):
+        arg = int(arg, 16)
+        ( data.srep(arg)
+            .cast("struct _PyInterpreterFrame *")
+            .dereference()
+        ).execprint()
+
+class pyobject(gdb.Command):
+    def __init__(self):
+        super().__init__("pyobject", gdb.COMMAND_USER, gdb.COMPLETE_NONE, False)
+
+    def invoke(self, arg, from_tty):
+        arg = int(arg, 16)
+        ( data.srep(arg)
+            .cast("PyObject *")
+            .dereference()
+        ).execprint()
+
+class pycode(gdb.Command):
+    def __init__(self):
+        super().__init__("pycode", gdb.COMMAND_USER, gdb.COMPLETE_NONE, False)
+
+    def invoke(self, arg, from_tty):
+        arg = int(arg, 16)
+        ( data.srep(arg)
+            .cast("PyCodeObject *")
+            .dereference()
+        ).execprint()
+
+class pyfunc(gdb.Command):
+    def __init__(self):
+        super().__init__("pyfunc", gdb.COMMAND_USER, gdb.COMPLETE_NONE, False)
+
+    def invoke(self, arg, from_tty):
+        arg = int(arg, 16)
+        ( data.srep(arg)
+            .cast("PyFunctionObject *")
+            .dereference()
+        ).execprint()
+
+class pystring(gdb.Command):
+    def __init__(self):
+        super().__init__("pystring", gdb.COMMAND_USER, gdb.COMPLETE_NONE, False)
+
+    def invoke(self, arg, from_tty):
+        arg = int(arg, 16)
+        print(get_py_object_string(arg))
+
+# FIXME: this particular command, if active will make the hot reload not work properly because the breakpoint will remain active.
+# Also quite a hack because it takes the tstate from the stack trace and does not keep count of other threads.
+# TODO: can you get a list of tstates ?
+class pybreakf(gdb.Command):
+    breakpoints = []
+    internal_bp_1 = None
+    internal_bp_2 = None
+
+    def __init__(self):
+        super().__init__("pybreakf", gdb.COMMAND_USER, gdb.COMPLETE_NONE, False)
+
+    def get_tstate_current_frame_addr(self):
+        tstate = utils.get_from_backtrace("_PyEval_EvalFrame", "tstate")
+        tstate_current_frame = (data.srep(tstate)
+            .cast("PyThreadState *")
+            .access("current_frame")
+            .reference()
+        ).parseeval()
+        return tstate_current_frame
+
+    def invoke(self, arg, from_tty):
+        l = arg.split(" ")
+        command = aux.pybreakcommands_type(l[0])
+        if command == aux.pybreakcommands_type.UNKOWN:
+            print(f"pybreakf: Unknown command {l[0]}.")
+            return
+        if command == aux.pybreakcommands_type.SHOW:
+            print(f"pybreakf: {self.breakpoints}")
+            return
+        function_name = l[1]
+        if command == aux.pybreakcommands_type.ADD:
+            if function_name not in self.breakpoints:
+                self.breakpoints.append(function_name)
+            else:
+                print(f"pybreakf: breakpoint already at {function_name}")
+        else:
+            try:
+                self.breakpoints.remove(function_name)
+            except ValueError:
+                print(f"pybreakf: {function_name} not in breakpoint list")
+        
+        if len(self.breakpoints) == 0:
+            if self.internal_bp.is_valid():
+                self.internal_bp.delete()
+            self.internal_bp = None
+        else:
+            tstate_current_frame_addr = self.get_tstate_current_frame_addr()
+            self.internal_bp = aux.Breakpoint_PyEval_EvalFrame(tstate_current_frame_addr, self.breakpoints)
+
+pybtrace()
+pyframe()
+pyobject()
+pycode()
+pyfunc()
+pystring()
+pybreakf()
