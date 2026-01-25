@@ -22,3 +22,6 @@ def get_from_backtrace(function, argument):
         return None
     address = m.group(2)
     return address
+
+def set_mem(expression, value):
+    gdb.execute(f"set {expression} = {value}")

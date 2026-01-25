@@ -3,6 +3,8 @@ import gdbscripts.common.utils as utils
 import gdbscripts.common.data as data
 import gdbscripts.python.aux as aux
 
+set_current_exception_enabled = True
+
 # TODO: set refcount to 0 after copying string ?
 def set_current_exception(tstate, value):
     tstate_current_exception = ( data.srep(tstate)
@@ -17,15 +19,40 @@ def get_current_exception(tstate):
         .dereferenceAccess("current_exception")
     ).parseeval()
 
+# two special cases, 0x3FFFFFFF and 0xFFFFFFFF ob_refcnt means that the obj is immortal.
+# we also need to add obj refs to &tstate->interp->gc; if we want GC to work on them
+# Reading material:
+# https://github.com/python/cpython/blob/6cb20a219a860eaf687b2d968b41c480c7461909/Include/internal/pycore_gc.h#L282
+# https://github.com/python/cpython/blob/6cb20a219a860eaf687b2d968b41c480c7461909/Python/gc.c#L1360
+# 
+def decrement_ob_refcnt(ob_addr):
+    expr = (data.srep(ob_addr)
+        .cast("Py_ssize_t*")
+        .dereference()
+    )
+    ob_ref = expr.parseeval()
+    if ( ob_ref == 0 
+        or ob_ref == 0xFFFFFFFF
+        or ob_ref == 0x3FFFFFFF):
+        return
+    # print(f"[DEBUG]: ob_ref: {ob_ref}\ns:{s}\nframe:{tstate_str}\n")
+    utils.set_mem(expr, ob_ref - 1)
+    pass
+
+# either set refcnt to 0 or call _Py_Dealloc after
 def get_py_object_string(address):
     tstate_str = utils.get_from_backtrace("_PyEval_EvalFrame", "tstate")
     exc_object_address = get_current_exception(tstate_str)
-    set_current_exception(tstate_str, 0)
+    if set_current_exception_enabled:
+        set_current_exception(tstate_str, 0)
     sa = str(( data.srep("PyObject_Str")
         .call(address)
-    ).parseeval(    )).split(" ")[0]
+    ).parseeval()).split(" ")[0]
     s = gdb.execute(f"x/s {sa}+0x28", to_string=True)
-    set_current_exception(tstate_str, exc_object_address)
+    # TODO: commented out, see function plate comment
+    # decrement_ob_refcnt(sa)
+    if set_current_exception_enabled:
+        set_current_exception(tstate_str, exc_object_address)
     # Strip gdb additions
     i = s.find("\"")
     s = s[i+1:-2]
